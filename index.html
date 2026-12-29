@@ -67,10 +67,10 @@ button:disabled{opacity:.4}
 </section>
 </main>
 
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.4/dist/mqtt.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
-const PREFIX = 'bingo25-mmu-', MAX = 10;
+const BROKER = 'wss://broker.emqx.io:8084/mqtt', PREFIX = 'bingo25-mmu/', MAX = 10;
 const store = {
   get(k){ try{return sessionStorage.getItem(k)}catch(e){return null} },
   set(k,v){ try{sessionStorage.setItem(k,v)}catch(e){} }
@@ -78,9 +78,9 @@ const store = {
 const pid = store.get('pid') || Math.random().toString(36).slice(2,10);
 store.set('pid', pid);
 
-let peer, isHost=false, room='', myName='', hostConn=null, S=null, draft=shuffle();
+let net=null, isHost=false, room='', myName='', S=null, draft=shuffle(), heard=0;
 let H = null;            // host-only game data
-const conns = {};        // host: pid -> connection
+const seen = {};         // host: guest pid -> time last heard
 
 function shuffle(){ const a=[...Array(25)].map((_,i)=>i+1); for(let i=24;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]} return a; }
 const LINES = (()=>{const L=[];for(let i=0;i<5;i++){L.push([0,1,2,3,4].map(c=>i*5+c));L.push([0,1,2,3,4].map(r=>r*5+i));}L.push([0,6,12,18,24],[4,8,12,16,20]);return L})();
@@ -93,31 +93,38 @@ function createGame(){
   if(!begin()) return;
   isHost=true;
   room=[...Array(4)].map(()=>'ABCDEFGHJKLMNPQRSTUVWXYZ'[Math.random()*24|0]).join('');
-  peer=new Peer(PREFIX+room);
-  peer.on('open',()=>{ if(!H){ H={phase:'lobby',players:[],turn:null,called:[],winners:[]}; addPlayer(pid,myName); } err(''); sync(); });
-  peer.on('connection',c=>{
-    c.on('data',m=>onHostData(c,m));
-    c.on('close',()=>{ if(c.pid && conns[c.pid]===c) drop(c.pid); });
+  open(PREFIX+room+'/host', onHostData, ()=>{
+    if(!H){ H={phase:'lobby',players:[],turn:null,called:[],winners:[]}; addPlayer(pid,myName); }
+    sync();
   });
-  watchPeer();
+  setInterval(()=>{
+    if(document.hidden || !net.connected) return;
+    for(const id in seen) if(Date.now()-seen[id]>25000) drop(id);
+  },5000);
+  document.addEventListener('visibilitychange',()=>{ if(!document.hidden) for(const id in seen) seen[id]=Date.now(); });
 }
 function addPlayer(id,name){ H.players.push({pid:id,name,ready:false,playing:H.phase==='lobby',online:true,board:null,wins:0}); }
-function onHostData(c,m){
-  if(!m || !H) return;
+function onHostData(m){
+  if(!H || typeof m.pid!=='string' || m.pid===pid || !/^[a-z0-9]{1,12}$/.test(m.pid)) return;
   if(m.type==='hello'){
     const name=String(m.name||'Player').slice(0,14);
-    let p=H.players.find(x=>x.pid===m.pid) || H.players.find(x=>!x.online && x.name===name);
-    if(m.pid===pid) return;
+    let p=H.players.find(x=>x.pid===m.pid);
     if(!p){
-      if(H.players.length>=MAX){ c.send({type:'full'}); return; }
-      addPlayer(String(m.pid),name); p=H.players[H.players.length-1];
+      p=H.players.find(x=>!x.online && x.name===name);
+      if(p){ if(H.turn===p.pid) H.turn=m.pid; H.winners=H.winners.map(w=>w===p.pid?m.pid:w); p.pid=m.pid; }
     }
-    p.online=true; c.pid=p.pid; conns[p.pid]=c; sync(); return;
+    if(!p){
+      if(H.players.length>=MAX){ publish(m.pid,{type:'full'}); return; }
+      addPlayer(m.pid,name); p=H.players[H.players.length-1]; p.online=false;
+    }
+    seen[p.pid]=Date.now();
+    if(!p.online){ p.online=true; sync(); } else publish(p.pid,view(p.pid));
+    return;
   }
-  if(c.pid && conns[c.pid]===c) act(c.pid,m);
+  if(seen[m.pid]) act(m.pid,m);
 }
 function drop(id){
-  delete conns[id];
+  delete seen[id];
   const p=H.players.find(x=>x.pid===id); if(!p) return;
   p.online=false;
   if(H.phase==='lobby') H.players=H.players.filter(x=>x!==p);
@@ -158,7 +165,7 @@ function view(id){
 }
 function sync(){
   if(!H) return;
-  for(const id in conns) if(conns[id].open) conns[id].send(view(id));
+  H.players.forEach(p=>{ if(p.pid!==pid && p.online) publish(p.pid,view(p.pid)); });
   onState(view(pid));
 }
 
@@ -168,41 +175,39 @@ function joinGame(){
   if(code.length!==4) return err('Enter the 4-letter game code.');
   if(!begin()) return;
   room=code; err('Connecting…');
-  peer=new Peer();
-  peer.on('open',()=>{ if(!hostConn || !hostConn.open) connect(); });
-  watchPeer();
+  const hello=()=>toHost({type:'hello',name:myName});
+  open(PREFIX+room+'/p/'+pid, m=>{
+    heard=Date.now(); err('');
+    if(m.type==='full') return err('This game is full.');
+    if(m.type==='state') onState(m);
+  }, ()=>{ if(!heard){ heard=1; err('Looking for the game…'); } hello(); });
+  setInterval(()=>{
+    hello();
+    if(net.connected && heard && Date.now()-heard>12000) err('No reply from the host. Check the code, and ask the host to keep the game on screen.');
+  },4000);
+  document.addEventListener('visibilitychange',()=>{ if(!document.hidden) hello(); });
 }
-let retry;
-function connect(){
-  clearTimeout(retry);
-  const c=peer.connect(PREFIX+room,{reliable:true}); hostConn=c;
-  c.on('open',()=>{ err(''); c.send({type:'hello',pid,name:myName}); });
-  c.on('data',m=>{ if(m.type==='full') return err('This game is full.'); if(m.type==='state') onState(m); });
-  c.on('close',()=>{ if(hostConn===c){ err('Lost the host. Reconnecting…'); again(); } });
-  retry=setTimeout(()=>{ if(!c.open){ err('Still trying… check the code, and keep the host\'s page open.'); c.close(); connect(); } },10000);
-}
-function again(){ clearTimeout(retry); retry=setTimeout(()=>{ if(peer && !peer.destroyed && !peer.disconnected) connect(); else again(); },2000); }
+const toHost = m => net.connected && net.publish(PREFIX+room+'/host', JSON.stringify({...m,pid}));
+const publish = (id,m) => net.connected && net.publish(PREFIX+room+'/p/'+id, JSON.stringify(m));
 
 /* ---------- shared ---------- */
+function open(topic,onMessage,onReady){
+  err('Connecting…');
+  net=mqtt.connect(BROKER,{reconnectPeriod:2000,connectTimeout:10000,keepalive:30});
+  net.on('connect',()=>net.subscribe(topic,e=>{ if(!e){ if(isHost) err(''); onReady(); } }));
+  net.on('message',(t,data)=>{ let m; try{m=JSON.parse(data)}catch(e){return} if(m) onMessage(m); });
+  net.on('offline',()=>err('Can\'t reach the game server. Retrying…'));
+  addEventListener('beforeunload',e=>{e.preventDefault();e.returnValue=''});
+}
 function begin(){
   myName=$('name').value.trim();
   if(!myName){ err('Type your name first.'); return false; }
-  if(typeof Peer==='undefined'){ err('No internet, or the connection library was blocked. Reload the page.'); return false; }
+  if(typeof mqtt==='undefined'){ err('No internet, or the connection library was blocked. Reload the page.'); return false; }
   store.set('name',myName);
   $('create').disabled=$('join').disabled=true;
   return true;
 }
-function watchPeer(){
-  peer.on('disconnected',()=>setTimeout(()=>{ if(!peer.destroyed && peer.disconnected) peer.reconnect(); },1500));
-  peer.on('error',e=>{
-    if(e.type==='peer-unavailable'){ err('No game found with that code yet. Retrying…'); again(); }
-    else if(e.type==='unavailable-id'){ err('Code already in use. Reload and create again.'); }
-    else err('Connection problem ('+e.type+'). Check your internet.');
-  });
-  document.addEventListener('visibilitychange',()=>{ if(!document.hidden && peer.disconnected && !peer.destroyed) peer.reconnect(); });
-  addEventListener('beforeunload',e=>{e.preventDefault();e.returnValue=''});
-}
-const send = m => isHost ? act(pid,m) : (hostConn && hostConn.open && hostConn.send(m));
+const send = m => isHost ? act(pid,m) : toHost(m);
 
 function onState(s){
   if(S && S.phase!=='lobby' && s.phase==='lobby') draft=shuffle();
