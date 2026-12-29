@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bingo 25</title>
+<style>
+:root{--bg:#14122b;--card:#211e42;--ink:#f4f2ff;--mute:#a7a2cf;--acc:#ffcb47;--hit:#ff5d73;--ok:#4ade80}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif;padding:16px}
+main{max-width:420px;margin:0 auto}
+h1{margin:4px 0 12px;text-align:center;letter-spacing:2px}
+.card{background:var(--card);border-radius:16px;padding:14px;margin-bottom:12px}
+input,button{font:inherit;border-radius:12px;border:0;padding:12px}
+input{width:100%;margin-bottom:10px;background:#fff;color:#111}
+button{background:var(--acc);color:#1b1500;font-weight:700;width:100%;margin-top:8px}
+button.alt{background:#37336a;color:var(--ink)}
+button:disabled{opacity:.4}
+.row{display:flex;gap:8px}
+.code{font-size:40px;font-weight:800;letter-spacing:8px;text-align:center;color:var(--acc)}
+.grid{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.grid button{margin:0;padding:0;aspect-ratio:1;background:#37336a;color:var(--ink);font-size:20px}
+.grid button.hit{background:var(--hit);text-decoration:line-through}
+.grid button.line{background:var(--ok);color:#052e12}
+.bingo{display:flex;justify-content:center;gap:10px;margin-bottom:10px}
+.bingo span{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;background:#37336a;font-weight:800;color:var(--mute)}
+.bingo span.on{background:var(--acc);color:#1b1500}
+.p{display:flex;justify-content:space-between;padding:4px 0}
+.mute{color:var(--mute);font-size:14px}
+.big{text-align:center;font-weight:800;font-size:20px;margin:6px 0 10px}
+#err{color:var(--hit);text-align:center;min-height:1.2em}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>BINGO 25</h1>
+<div id="err" role="status"></div>
+
+<section id="home">
+  <div class="card">
+    <input id="name" maxlength="14" placeholder="Your name">
+    <button id="create">Create a game</button>
+  </div>
+  <div class="card">
+    <input id="code" maxlength="4" placeholder="Game code" autocapitalize="characters">
+    <button id="join" class="alt">Join game</button>
+  </div>
+  <div class="card mute">Everyone fills a 5×5 card with 1–25. Take turns calling a number. Each full row, column or diagonal gives one letter. First to spell BINGO (5 lines) wins.</div>
+</section>
+
+<section id="game" class="hide">
+  <div id="invite" class="card">
+    <div class="mute" style="text-align:center">Game code</div>
+    <div class="code" id="roomcode"></div>
+    <button id="share">Share invite</button>
+    <div class="row"><button id="wa" class="alt">WhatsApp</button><button id="copy" class="alt">Copy</button></div>
+  </div>
+  <div class="bingo" id="letters"><span>B</span><span>I</span><span>N</span><span>G</span><span>O</span></div>
+  <div class="big" id="status"></div>
+  <div class="grid" id="grid"></div>
+  <div id="setup" class="row"><button id="random" class="alt">Shuffle</button><button id="clear" class="alt">Fill myself</button></div>
+  <button id="ready"></button>
+  <button id="start">Start game</button>
+  <button id="again">Play again</button>
+  <div class="card" style="margin-top:12px" id="players"></div>
+</section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const PREFIX = 'bingo25-mmu-', MAX = 10;
+const store = {
+  get(k){ try{return sessionStorage.getItem(k)}catch(e){return null} },
+  set(k,v){ try{sessionStorage.setItem(k,v)}catch(e){} }
+};
+const pid = store.get('pid') || Math.random().toString(36).slice(2,10);
+store.set('pid', pid);
+
+let peer, isHost=false, room='', myName='', hostConn=null, S=null, draft=shuffle();
+let H = null;            // host-only game data
+const conns = {};        // host: pid -> connection
+
+function shuffle(){ const a=[...Array(25)].map((_,i)=>i+1); for(let i=24;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]} return a; }
+const LINES = (()=>{const L=[];for(let i=0;i<5;i++){L.push([0,1,2,3,4].map(c=>i*5+c));L.push([0,1,2,3,4].map(r=>r*5+i));}L.push([0,6,12,18,24],[4,8,12,16,20]);return L})();
+const doneLines = (board,called) => LINES.filter(l=>l.every(i=>called.includes(board[i])));
+const validBoard = b => Array.isArray(b) && b.length===25 && new Set(b).size===25 && b.every(n=>Number.isInteger(n)&&n>=1&&n<=25);
+const err = t => $('err').textContent = t || '';
+
+/* ---------- host ---------- */
+function createGame(){
+  if(!begin()) return;
+  isHost=true;
+  room=[...Array(4)].map(()=>'ABCDEFGHJKLMNPQRSTUVWXYZ'[Math.random()*24|0]).join('');
+  peer=new Peer(PREFIX+room);
+  peer.on('open',()=>{ if(!H){ H={phase:'lobby',players:[],turn:null,called:[],winners:[]}; addPlayer(pid,myName); } err(''); sync(); });
+  peer.on('connection',c=>{
+    c.on('data',m=>onHostData(c,m));
+    c.on('close',()=>{ if(c.pid && conns[c.pid]===c) drop(c.pid); });
+  });
+  watchPeer();
+}
+function addPlayer(id,name){ H.players.push({pid:id,name,ready:false,playing:H.phase==='lobby',online:true,board:null,wins:0}); }
+function onHostData(c,m){
+  if(!m || !H) return;
+  if(m.type==='hello'){
+    const name=String(m.name||'Player').slice(0,14);
+    let p=H.players.find(x=>x.pid===m.pid) || H.players.find(x=>!x.online && x.name===name);
+    if(m.pid===pid) return;
+    if(!p){
+      if(H.players.length>=MAX){ c.send({type:'full'}); return; }
+      addPlayer(String(m.pid),name); p=H.players[H.players.length-1];
+    }
+    p.online=true; c.pid=p.pid; conns[p.pid]=c; sync(); return;
+  }
+  if(c.pid && conns[c.pid]===c) act(c.pid,m);
+}
+function drop(id){
+  delete conns[id];
+  const p=H.players.find(x=>x.pid===id); if(!p) return;
+  p.online=false;
+  if(H.phase==='lobby') H.players=H.players.filter(x=>x!==p);
+  else if(H.turn===id) nextTurn();
+  sync();
+}
+function nextTurn(){
+  const list=H.players.filter(p=>p.playing);
+  const i=list.findIndex(p=>p.pid===H.turn);
+  for(let k=1;k<=list.length;k++){ const p=list[(i+k)%list.length]; if(p.online){H.turn=p.pid;return;} }
+}
+function act(id,m){
+  const p=H.players.find(x=>x.pid===id); if(!p) return;
+  if(m.type==='ready' && H.phase==='lobby'){
+    if(m.board===null){p.ready=false;p.board=null}
+    else if(validBoard(m.board)){p.ready=true;p.board=m.board.slice()}
+  } else if(m.type==='start' && id===pid && H.phase==='lobby' && canStart()){
+    H.phase='play'; H.called=[]; H.winners=[];
+    H.turn=H.players[Math.random()*H.players.length|0].pid;
+  } else if(m.type==='call' && H.phase==='play' && H.turn===id && Number.isInteger(m.n) && m.n>=1 && m.n<=25 && !H.called.includes(m.n)){
+    H.called.push(m.n);
+    const win=H.players.filter(x=>x.playing && doneLines(x.board,H.called).length>=5);
+    if(win.length){ H.phase='over'; H.winners=win.map(x=>x.pid); win.forEach(x=>x.wins++); }
+    else nextTurn();
+  } else if(m.type==='again' && id===pid && H.phase==='over'){
+    H.phase='lobby'; H.called=[]; H.winners=[]; H.turn=null;
+    H.players=H.players.filter(x=>x.online);
+    H.players.forEach(x=>{x.ready=false;x.board=null;x.playing=true});
+  }
+  sync();
+}
+const canStart = () => H.players.length>=2 && H.players.every(p=>p.ready);
+function view(id){
+  return {type:'state',phase:H.phase,turn:H.turn,called:H.called,winners:H.winners,
+    board:(H.players.find(p=>p.pid===id)||{}).board||null,
+    players:H.players.map(p=>({pid:p.pid,name:p.name,ready:p.ready,online:p.online,playing:p.playing,wins:p.wins,
+      lines:p.playing&&p.board?Math.min(5,doneLines(p.board,H.called).length):0}))};
+}
+function sync(){
+  if(!H) return;
+  for(const id in conns) if(conns[id].open) conns[id].send(view(id));
+  onState(view(pid));
+}
+
+/* ---------- guest ---------- */
+function joinGame(){
+  const code=$('code').value.trim().toUpperCase();
+  if(code.length!==4) return err('Enter the 4-letter game code.');
+  if(!begin()) return;
+  room=code; err('Connecting…');
+  peer=new Peer();
+  peer.on('open',()=>{ if(!hostConn || !hostConn.open) connect(); });
+  watchPeer();
+}
+let retry;
+function connect(){
+  clearTimeout(retry);
+  const c=peer.connect(PREFIX+room,{reliable:true}); hostConn=c;
+  c.on('open',()=>{ err(''); c.send({type:'hello',pid,name:myName}); });
+  c.on('data',m=>{ if(m.type==='full') return err('This game is full.'); if(m.type==='state') onState(m); });
+  c.on('close',()=>{ if(hostConn===c){ err('Lost the host. Reconnecting…'); again(); } });
+  retry=setTimeout(()=>{ if(!c.open){ err('Still trying… check the code, and keep the host\'s page open.'); c.close(); connect(); } },10000);
+}
+function again(){ clearTimeout(retry); retry=setTimeout(()=>{ if(peer && !peer.destroyed && !peer.disconnected) connect(); else again(); },2000); }
+
+/* ---------- shared ---------- */
+function begin(){
+  myName=$('name').value.trim();
+  if(!myName){ err('Type your name first.'); return false; }
+  if(typeof Peer==='undefined'){ err('No internet, or the connection library was blocked. Reload the page.'); return false; }
+  store.set('name',myName);
+  $('create').disabled=$('join').disabled=true;
+  return true;
+}
+function watchPeer(){
+  peer.on('disconnected',()=>setTimeout(()=>{ if(!peer.destroyed && peer.disconnected) peer.reconnect(); },1500));
+  peer.on('error',e=>{
+    if(e.type==='peer-unavailable'){ err('No game found with that code yet. Retrying…'); again(); }
+    else if(e.type==='unavailable-id'){ err('Code already in use. Reload and create again.'); }
+    else err('Connection problem ('+e.type+'). Check your internet.');
+  });
+  document.addEventListener('visibilitychange',()=>{ if(!document.hidden && peer.disconnected && !peer.destroyed) peer.reconnect(); });
+  addEventListener('beforeunload',e=>{e.preventDefault();e.returnValue=''});
+}
+const send = m => isHost ? act(pid,m) : (hostConn && hostConn.open && hostConn.send(m));
+
+function onState(s){
+  if(S && S.phase!=='lobby' && s.phase==='lobby') draft=shuffle();
+  if(s.board) draft=s.board.slice();
+  if(s.phase==='play' && s.turn===pid && (!S||S.turn!==pid) && navigator.vibrate) navigator.vibrate(120);
+  S=s; render();
+}
+function render(){
+  const me=S.players.find(p=>p.pid===pid); if(!me) return;
+  const lobby=S.phase==='lobby', myTurn=S.phase==='play'&&S.turn===pid;
+  $('home').classList.add('hide'); $('game').classList.remove('hide');
+  $('roomcode').textContent=room;
+  $('invite').classList.toggle('hide',!lobby);
+  const board = me.playing ? draft : null;
+  const lines = board ? doneLines(board,S.called) : [];
+  const inLine = new Set(lines.flat());
+  [...$('letters').children].forEach((el,i)=>el.classList.toggle('on',i<lines.length));
+  const g=$('grid'); g.textContent='';
+  if(board) board.forEach((n,i)=>{
+    const b=document.createElement('button'); b.textContent=n||'';
+    const hit=S.called.includes(n);
+    if(hit) b.className=inLine.has(i)?'line':'hit';
+    b.onclick=()=>{
+      if(lobby && !me.ready && !draft[i]){ draft[i]=Math.max(0,...draft)+1; render(); }
+      else if(myTurn && !hit) send({type:'call',n});
+    };
+    g.appendChild(b);
+  });
+  const name=id=>(S.players.find(p=>p.pid===id)||{}).name||'Someone';
+  const last=S.called[S.called.length-1];
+  let t;
+  if(!me.playing) t='Game in progress. You join the next round.';
+  else if(lobby) t=me.ready?'Waiting for others…':(draft.every(n=>n)?'Set your card, then tap Ready':'Tap boxes to place '+(Math.max(0,...draft)+1));
+  else if(S.phase==='over') t=S.winners.includes(pid)?(S.winners.length>1?'BINGO! It\'s a tie 🎉':'BINGO! You win 🎉'):S.winners.map(name).join(' & ')+' won';
+  else t=(last?'Called: '+last+' · ':'')+(myTurn?'YOUR TURN, pick a number':name(S.turn)+'\'s turn');
+  $('status').textContent=t;
+  $('setup').classList.toggle('hide',!lobby||me.ready);
+  $('ready').classList.toggle('hide',!lobby);
+  $('ready').textContent=me.ready?'Edit my card':'Ready';
+  $('ready').disabled=!draft.every(n=>n);
+  $('start').classList.toggle('hide',!(isHost&&lobby));
+  if(isHost) $('start').disabled=!canStart();
+  $('again').classList.toggle('hide',!(isHost&&S.phase==='over'));
+  const list=$('players'); list.textContent='';
+  S.players.forEach(p=>{
+    const row=document.createElement('div'); row.className='p';
+    const a=document.createElement('span'), b=document.createElement('span');
+    a.textContent=(S.phase==='play'&&S.turn===p.pid?'▶ ':'')+p.name+(p.pid===pid?' (you)':'')+(p.online?'':' · offline');
+    b.textContent=(lobby?(p.ready?'✅ ready':'filling…'):('BINGO'.slice(0,p.lines)||'–'))+(p.wins?' · 🏆'+p.wins:'');
+    row.append(a,b); list.appendChild(row);
+  });
+}
+
+const link = () => location.protocol.startsWith('http') ? location.origin+location.pathname+'?room='+room : '';
+const invite = () => 'Play Bingo 25 with me! Game code: '+room+(link()?'\n'+link():'');
+$('create').onclick=createGame;
+$('join').onclick=joinGame;
+$('random').onclick=()=>{draft=shuffle();render()};
+$('clear').onclick=()=>{draft=Array(25).fill(0);render()};
+$('ready').onclick=()=>{ const me=S.players.find(p=>p.pid===pid); send({type:'ready',board:me.ready?null:draft.slice()}); };
+$('start').onclick=()=>send({type:'start'});
+$('again').onclick=()=>send({type:'again'});
+$('wa').onclick=()=>window.open('https://wa.me/?text='+encodeURIComponent(invite()),'_blank');
+$('copy').onclick=async()=>{ try{await navigator.clipboard.writeText(invite());$('copy').textContent='Copied'}catch(e){prompt('Copy this',invite())} };
+$('share').onclick=()=>navigator.share?navigator.share({text:invite()}).catch(()=>{}):$('copy').click();
+$('name').value=store.get('name')||'';
+$('code').value=(new URLSearchParams(location.search).get('room')||'').slice(0,4).toUpperCase();
+if($('code').value){ $('create').classList.add('hide'); }
+</script>
+</body>
+</html>
